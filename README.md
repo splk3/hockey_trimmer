@@ -5,12 +5,55 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-An automated Python command-line utility for analyzing ice hockey game videos,
+An automated desktop and Python command-line utility for analyzing hockey videos,
 detecting on-screen scoreboard overlays (period, clock, scores), and cleanly
 trimming the beginning and end of the recording to save space and watch time.
 
 Tuned for broadcasts and arena streaming feeds (such as **Black Bear TV**,
 LiveBarn, Pixellot, and standard broadcast scorebugs).
+
+---
+
+## Linux desktop app
+
+The x86-64 AppImage is intended for Ubuntu/Debian desktops with a screen of
+at least 1280x720. Download `Hockey-Trimmer-x86_64.AppImage` and its `.sha256`
+file from [Releases](https://github.com/splk3/hockey_trimmer/releases). In the
+download directory, verify and start it:
+
+```bash
+sha256sum -c Hockey-Trimmer-x86_64.AppImage.sha256
+chmod +x Hockey-Trimmer-x86_64.AppImage
+./Hockey-Trimmer-x86_64.AppImage
+```
+
+The app requires FFmpeg and FFprobe on the system; it will explain how to
+install them if missing (`sudo apt install ffmpeg`). Some desktops require
+FUSE to run AppImages; alternatively run the image with `--appimage-extract`
+and start `squashfs-root/AppRun`. If video playback is unavailable, install
+the multimedia codecs and libraries provided by your distribution. Tesseract
+is optional; the app mentions it for generic presets when it is missing.
+
+1. Add the files for **one** game in playing order and choose **Prepare video**.
+   The parts must have matching video and audio stream parameters. Incompatible
+   parts are rejected rather than silently re-encoded. Combining parts needs
+   temporary disk space.
+2. Choose a scoreboard preset, play or seek to a frame with a visible scoreboard,
+   and capture it. Drag a new red box if needed and confirm the box. Analyze, or
+   skip detection and select boundaries manually.
+3. Review the detected puck-drop and final-horn references, play the video,
+   adjust clip in/out points, and refresh the boundary previews. The previews
+   are not saved. If detection fails, use the same controls to select both
+   boundaries yourself.
+4. Choose a new output file and confirm the export. Fast copy is the default:
+   cuts may move to nearby keyframes. Select re-encoding for more precise cuts
+   at the cost of time and quality. Existing output files are never overwritten.
+
+The layout scrolls on smaller windows; increase the window or display size if
+controls are difficult to see. Playback depends on your desktop's multimedia
+codecs. From source, install `pip install -e '.[gui]'` and run
+`hockey-trimmer-gui`; the existing CLI remains available as before. Version
+tags beginning with `v` trigger the tested Linux AppImage release workflow.
 
 ---
 

@@ -13,6 +13,19 @@ import io
 from PIL import Image
 
 
+def external_process_env():
+    """Keep bundled libraries out of external media tools' search path."""
+    if not getattr(sys, "frozen", False):
+        return None
+    env = os.environ.copy()
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original is None:
+        env.pop("LD_LIBRARY_PATH", None)
+    else:
+        env["LD_LIBRARY_PATH"] = original
+    return env
+
+
 @dataclass
 class VideoInfo:
     """Metadata for a video file."""
@@ -41,7 +54,12 @@ def probe_video(video_path: str) -> VideoInfo:
         video_path,
     ]
     res = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+        env=external_process_env(),
     )
     data = json.loads(res.stdout)
 
@@ -103,7 +121,11 @@ def extract_frame_at_timestamp(
     ]
     try:
         proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            env=external_process_env(),
         )
         if proc.stdout:
             return Image.open(io.BytesIO(proc.stdout)).convert("RGB")
@@ -144,6 +166,7 @@ def get_keyframes_near(
             stderr=subprocess.DEVNULL,
             text=True,
             check=True,
+            env=external_process_env(),
         )
         keyframes = []
         for line in res.stdout.strip().splitlines():
@@ -225,7 +248,11 @@ def concat_videos(input_paths: Sequence[str], output_path: str) -> bool:
         ]
         try:
             res = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=external_process_env(),
             )
         except OSError as exc:
             print(f"Video concatenation failed:\n{exc}", file=sys.stderr)
@@ -344,7 +371,11 @@ class VideoTrimmer:
             ]
 
         res = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=external_process_env(),
         )
         if hevc and res.returncode != 0:
             print(f"HEVC encoding failed:\n{res.stderr}", file=sys.stderr)

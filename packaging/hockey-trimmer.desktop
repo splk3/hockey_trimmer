@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Hockey Trimmer
+Comment=Review and trim hockey game videos
+Exec=hockey-trimmer
+Icon=hockey-trimmer
+Categories=AudioVideo;Video;
+Terminal=false
