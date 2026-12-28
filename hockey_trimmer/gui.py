@@ -265,6 +265,13 @@ class MainWindow(QMainWindow):
         self.button("Play / pause", self.toggle_play, playback)
         self.seek = QSlider(Qt.Horizontal)
         self.seek.sliderMoved.connect(self.player.setPosition)
+        self.seek.actionTriggered.connect(
+            lambda _: (
+                self.player.setPosition(self.seek.sliderPosition())
+                if not self.seek.isSliderDown()
+                else None
+            )
+        )
         playback.addWidget(self.seek, 1)
         self.position_label = QLabel("00:00 / 00:00")
         playback.addWidget(self.position_label)
@@ -432,9 +439,10 @@ class MainWindow(QMainWindow):
     def prepared(self, result):
         self.source, info = result
         self.duration = info.duration
-        self.start.setMaximum(self.duration)
-        self.end.setMaximum(self.duration)
-        self.end.setValue(self.duration)
+        maximum = int(self.duration * 100) / 100
+        self.start.setMaximum(maximum)
+        self.end.setMaximum(maximum)
+        self.end.setValue(maximum)
         self.seek.setMaximum(int(self.duration * 1000))
         self.player.setSource(QUrl.fromLocalFile(os.path.abspath(self.source)))
         first = Path(self.parts.item(0).text())

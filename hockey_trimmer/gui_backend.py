@@ -44,6 +44,7 @@ def stream_signature(path):
         env=external_process_env(),
     )
     fields = (
+        "index",
         "codec_type",
         "codec_name",
         "profile",
