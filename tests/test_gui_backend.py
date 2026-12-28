@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -105,6 +106,19 @@ class TestDesktopMedia(unittest.TestCase):
             gui_backend.export_video("source", str(target), 1, 10, True)
         self.assertEqual(target.read_bytes(), b"other")
         self.assertEqual(list(self.directory.iterdir()), [target])
+
+    @patch("hockey_trimmer.gui_backend.VideoTrimmer")
+    @patch("hockey_trimmer.gui_backend.os.link")
+    def test_export_rejects_filesystem_without_hard_links_before_encoding(
+        self, link, trimmer
+    ):
+        link.side_effect = OSError(errno.EOPNOTSUPP, "Operation not supported")
+        with self.assertRaisesRegex(RuntimeError, "Choose a writable location"):
+            gui_backend.export_video(
+                "source", str(self.directory / "out.mp4"), 0, 10, True
+            )
+        trimmer.assert_not_called()
+        self.assertEqual(list(self.directory.iterdir()), [])
 
     @patch("hockey_trimmer.gui_backend.VideoTrimmer")
     def test_failed_export_cleans_up_temporary_file(self, trimmer):

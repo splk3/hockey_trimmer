@@ -48,6 +48,9 @@ is optional; the app mentions it for generic presets when it is missing.
 4. Choose a new output file and confirm the export. Fast copy is the default:
    cuts may move to nearby keyframes. Select re-encoding for more precise cuts
    at the cost of time and quality. Existing output files are never overwritten.
+   The output filesystem must support hard links; FAT and exFAT destinations
+   are not supported. Choose a writable location on a filesystem that supports
+   hard links, such as a local ext4 filesystem.
 
 The layout scrolls on smaller windows; increase the window or display size if
 controls are difficult to see. Playback depends on your desktop's multimedia

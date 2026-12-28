@@ -103,6 +103,18 @@ def export_video(source, destination, start, end, reencode):
         raise FileExistsError(f"Output already exists: {target}")
     if not 0 <= start < end:
         raise ValueError("The clip end must be later than its start.")
+    with tempfile.TemporaryDirectory(
+        prefix=".hockey-trimmer-check-", dir=target.parent
+    ) as directory:
+        probe = Path(directory) / "probe"
+        probe.touch()
+        try:
+            os.link(probe, probe.with_name("link"))
+        except OSError as exc:
+            raise RuntimeError(
+                "Cannot export to this location because hard links are unavailable. "
+                "Choose a writable location on a filesystem that supports hard links."
+            ) from exc
     fd, temporary = tempfile.mkstemp(
         prefix=".hockey-trimmer-", suffix=target.suffix, dir=target.parent
     )
