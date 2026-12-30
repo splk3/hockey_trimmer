@@ -39,8 +39,9 @@ is optional; the app mentions it for generic presets when it is missing.
    parts are rejected rather than silently re-encoded. Combining parts needs
    temporary disk space.
 2. Choose a scoreboard preset, play or seek to a frame with a visible scoreboard,
-   and capture it. Drag a new red box if needed and confirm the box. Analyze, or
-   skip detection and select boundaries manually.
+   and capture it. Drag a new red box if needed, or tab to the box and use the
+   arrow keys to move it (Shift + arrows resize its right and bottom edges).
+   Confirm the box. Analyze, or skip detection and select boundaries manually.
 3. Review the detected puck-drop and final-horn references, play the video,
    adjust clip in/out points, and refresh the boundary previews. The previews
    are not saved. If detection fails, use the same controls to select both

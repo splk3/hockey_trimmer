@@ -66,6 +66,50 @@ class TestDesktopWindow(unittest.TestCase):
             self.assertAlmostEqual(actual, expected, delta=0.01)
         self.assertFalse(self.window.roi_confirmed)
 
+    def test_keyboard_moves_and_resizes_scoreboard_box(self):
+        from PIL import Image
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        image = self.window.roi_image
+        image.set_image(Image.new("RGB", (400, 200)))
+        image.roi = (0.1, 0.2, 0.5, 0.6)
+        self.window.confirm_roi.setChecked(True)
+        QTest.keyClick(image, Qt.Key_Right)
+        self.assertAlmostEqual(image.roi[0], 0.11)
+        self.assertAlmostEqual(image.roi[2], 0.51)
+        self.assertFalse(self.window.roi_confirmed)
+        self.assertFalse(self.window.confirm_roi.isChecked())
+        self.window.confirm_roi.setChecked(True)
+        QTest.keyClick(image, Qt.Key_Down, Qt.ShiftModifier)
+        self.assertAlmostEqual(image.roi[1], 0.2)
+        self.assertAlmostEqual(image.roi[3], 0.61)
+        self.assertFalse(self.window.roi_confirmed)
+        self.assertIn("0.610", self.window.roi_label.text())
+
+    def test_keyboard_scoreboard_box_stays_within_frame(self):
+        from PIL import Image
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        image = self.window.roi_image
+        image.set_image(Image.new("RGB", (400, 200)))
+        image.roi = (0.0, 0.0, 1.0, 1.0)
+        self.window.confirm_roi.setChecked(True)
+        QTest.keyClick(image, Qt.Key_Left)
+        QTest.keyClick(image, Qt.Key_Right, Qt.ShiftModifier)
+        self.assertEqual(image.roi, (0.0, 0.0, 1.0, 1.0))
+        self.assertTrue(self.window.roi_confirmed)
+        image.roi = (0.5, 0.5, 0.51, 0.51)
+        QTest.keyClick(image, Qt.Key_Left, Qt.ShiftModifier)
+        QTest.keyClick(image, Qt.Key_Up, Qt.ShiftModifier)
+        self.assertAlmostEqual(image.roi[2] - image.roi[0], 0.01)
+        self.assertAlmostEqual(image.roi[3] - image.roi[1], 0.01)
+        image.roi = (0.999, 0.1, 1.0, 0.105)
+        QTest.keyClick(image, Qt.Key_Left, Qt.ShiftModifier)
+        self.assertEqual(image.roi, (0.999, 0.1, 1.0, 0.105))
+        self.assertEqual(image.focusPolicy(), Qt.StrongFocus)
+
     def test_cancelled_worker_does_not_report_success(self):
         from hockey_trimmer.gui import Worker
 

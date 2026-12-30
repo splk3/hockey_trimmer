@@ -88,6 +88,12 @@ class RoiImage(QLabel):
         super().__init__("Capture a frame where the scoreboard is visible.")
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumSize(320, 180)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Scoreboard box")
+        self.setAccessibleDescription(
+            "Use arrow keys to move the box. Hold Shift and use arrow keys "
+            "to resize its right and bottom edges."
+        )
         self.image = None
         self.roi = (0.045, 0.020, 0.255, 0.140)
         self.origin = None
@@ -154,6 +160,35 @@ class RoiImage(QLabel):
         )
         self.update()
         self.changed.emit()
+
+    def keyPressEvent(self, event):
+        steps = {
+            Qt.Key_Left: (-0.01, 0),
+            Qt.Key_Right: (0.01, 0),
+            Qt.Key_Up: (0, -0.01),
+            Qt.Key_Down: (0, 0.01),
+        }
+        if self.image is None or event.key() not in steps:
+            super().keyPressEvent(event)
+            return
+        dx, dy = steps[event.key()]
+        x1, y1, x2, y2 = self.roi
+        if event.modifiers() & Qt.ShiftModifier:
+            new_roi = (
+                x1,
+                y1,
+                max(min(1.0, x1 + 0.01), min(1.0, x2 + dx)) if dx else x2,
+                max(min(1.0, y1 + 0.01), min(1.0, y2 + dy)) if dy else y2,
+            )
+        else:
+            dx = max(-x1, min(1.0 - x2, dx))
+            dy = max(-y1, min(1.0 - y2, dy))
+            new_roi = (x1 + dx, y1 + dy, x2 + dx, y2 + dy)
+        if new_roi != self.roi:
+            self.roi = new_roi
+            self.update()
+            self.changed.emit()
+        event.accept()
 
 
 class MainWindow(QMainWindow):
@@ -232,7 +267,8 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.roi_label)
         controls.addWidget(
             QLabel(
-                "Seek to a visible scoreboard, capture a frame, then drag a box to correct it."
+                "Capture a visible scoreboard, then drag a box or focus it and use "
+                "arrow keys to move it. Shift + arrows resize its right and bottom edges."
             )
         )
         self.roi_image = RoiImage()
@@ -706,7 +742,8 @@ def main():
         QMessageBox.information(
             window,
             "Display space",
-            "For the best experience use at least a 1280x720 display and increase the window or display size. Scroll if needed.",
+            "For the best experience use at least a 1280x720 display and increase "
+            "the window or display size. Scroll if needed.",
         )
     window.show()
     if smoke_test:

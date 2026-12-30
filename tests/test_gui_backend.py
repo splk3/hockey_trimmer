@@ -181,6 +181,78 @@ class TestDesktopMedia(unittest.TestCase):
     "FFmpeg tools are required",
 )
 class TestDesktopMediaIntegration(unittest.TestCase):
+    def test_rejects_audio_only_and_differently_rotated_video(self):
+        with tempfile.TemporaryDirectory() as directory:
+            audio = str(Path(directory) / "audio.m4a")
+            video = str(Path(directory) / "video.mp4")
+            rotated = str(Path(directory) / "rotated.mp4")
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=1",
+                    audio,
+                ],
+                check=True,
+            )
+            with self.assertRaisesRegex(ValueError, "No video stream"):
+                gui_backend.prepare_video([audio], directory)
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x120:rate=10:duration=1",
+                    "-c:v",
+                    "libx264",
+                    video,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    video,
+                    "-c",
+                    "copy",
+                    "-metadata:s:v:0",
+                    "rotate=90",
+                    rotated,
+                ],
+                check=True,
+            )
+            if gui_backend.stream_signature(video) == gui_backend.stream_signature(
+                rotated
+            ):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-y",
+                        "-display_rotation",
+                        "90",
+                        "-i",
+                        video,
+                        "-c",
+                        "copy",
+                        rotated,
+                    ],
+                    check=True,
+                )
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                gui_backend.prepare_video([video, rotated], directory)
+
     def test_prepare_and_export_compatible_parts_and_reject_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = [str(Path(directory) / f"part{i}.mkv") for i in range(3)]
