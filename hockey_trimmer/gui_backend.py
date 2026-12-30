@@ -67,16 +67,27 @@ def stream_signature(path):
     audio = [s for s in streams if s.get("codec_type") == "audio"]
     if not video:
         raise ValueError(f"No video stream found in {path}")
-    return tuple(tuple(s.get(field) for field in fields) for s in video + audio)
+    return tuple(
+        tuple(s.get(field) for field in fields)
+        + (
+            s.get("tags", {}).get("rotate"),
+            tuple(
+                (side.get("displaymatrix"), side.get("rotation"))
+                for side in s.get("side_data_list", [])
+                if side.get("side_data_type") == "Display Matrix"
+            ),
+        )
+        for s in video + audio
+    )
 
 
 def prepare_video(paths, directory):
     if not paths:
         raise ValueError("Choose at least one video file.")
+    reference = stream_signature(paths[0])
     if len(paths) == 1:
         path = paths[0]
     else:
-        reference = stream_signature(paths[0])
         for path in paths[1:]:
             if stream_signature(path) != reference:
                 raise ValueError(

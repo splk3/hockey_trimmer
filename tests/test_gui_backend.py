@@ -55,6 +55,51 @@ class TestDesktopMedia(unittest.TestCase):
         self.assertIn("h264", signature[0])
         self.assertIn("48000", signature[1])
 
+    @patch("hockey_trimmer.gui_backend.subprocess.run")
+    def test_signature_distinguishes_display_matrix_and_legacy_rotation(self, run):
+        stream = {"codec_type": "video", "codec_name": "h264"}
+
+        def signature():
+            run.return_value.stdout = json.dumps({"streams": [stream]})
+            return gui_backend.stream_signature("part.mp4")
+
+        baseline = signature()
+        stream["tags"] = {"rotate": "90"}
+        self.assertNotEqual(baseline, signature())
+        stream.pop("tags")
+        stream["side_data_list"] = [
+            {
+                "side_data_type": "Display Matrix",
+                "displaymatrix": "matrix",
+                "rotation": 90,
+            }
+        ]
+        rotated = signature()
+        self.assertNotEqual(baseline, rotated)
+        stream["side_data_list"][0]["displaymatrix"] = "different matrix"
+        self.assertNotEqual(rotated, signature())
+        stream["side_data_list"][0]["displaymatrix"] = "matrix"
+        stream["side_data_list"][0]["rotation"] = 180
+        self.assertNotEqual(rotated, signature())
+
+    @patch("hockey_trimmer.gui_backend.probe_video")
+    @patch("hockey_trimmer.gui_backend.subprocess.run")
+    def test_single_file_without_video_is_rejected(self, run, probe):
+        run.return_value.stdout = json.dumps({"streams": [{"codec_type": "audio"}]})
+        with self.assertRaisesRegex(ValueError, "No video stream"):
+            gui_backend.prepare_video(["audio.mp4"], self.temp.name)
+        probe.assert_not_called()
+
+    @patch("hockey_trimmer.gui_backend.probe_video")
+    @patch("hockey_trimmer.gui_backend.stream_signature")
+    def test_single_video_is_prepared(self, signature, probe):
+        probe.return_value = self.info
+        self.assertEqual(
+            gui_backend.prepare_video(["video.mp4"], self.temp.name),
+            ("video.mp4", self.info),
+        )
+        signature.assert_called_once_with("video.mp4")
+
     @patch("hockey_trimmer.gui_backend.concat_videos")
     @patch("hockey_trimmer.gui_backend.stream_signature")
     def test_incompatible_parts_stop_before_concatenation(self, signature, concat):
