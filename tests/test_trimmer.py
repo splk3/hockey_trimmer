@@ -4,9 +4,12 @@ Tests for trimmer utility functions and keyframe logic.
 
 import io
 import os
+import subprocess
+import threading
 import unittest
 from unittest.mock import patch, MagicMock
 from hockey_trimmer.trimmer import (
+    OperationCancelled,
     VideoInfo,
     concat_videos,
     snap_to_keyframes,
@@ -67,6 +70,31 @@ class TestConcatVideos(unittest.TestCase):
         ), patch("sys.stderr", new_callable=io.StringIO) as stderr:
             self.assertFalse(concat_videos(["a.mp4", "b.mp4"], "out.mp4"))
         self.assertIn("ffmpeg", stderr.getvalue())
+        self.assertFalse(os.path.exists(list_path))
+
+    @patch("hockey_trimmer.trimmer.subprocess.Popen")
+    def test_concat_cancellation_terminates_process_and_cleans_list(self, mock_popen):
+        list_path = None
+        proc = MagicMock()
+
+        def fake_popen(cmd, **kwargs):
+            nonlocal list_path
+            list_path = cmd[cmd.index("-i") + 1]
+            return proc
+
+        mock_popen.side_effect = fake_popen
+        event = threading.Event()
+
+        def communicate(timeout=None):
+            if timeout is not None:
+                event.set()
+                raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=timeout)
+            return ("", "")
+
+        proc.communicate.side_effect = communicate
+        with self.assertRaises(OperationCancelled):
+            concat_videos(["a.mp4", "b.mp4"], "out.mp4", cancel_event=event)
+        proc.terminate.assert_called_once()
         self.assertFalse(os.path.exists(list_path))
 
 
@@ -182,6 +210,29 @@ class TestVideoTrimmer(unittest.TestCase):
                 self.assertIn("copy", cmd)
                 self.assertIn("10.000", cmd)
                 self.assertIn("50.000", cmd)
+
+    @patch("hockey_trimmer.trimmer.subprocess.Popen")
+    @patch("hockey_trimmer.trimmer.probe_video")
+    def test_trim_cancellation_terminates_process(self, mock_probe, mock_popen):
+        mock_probe.return_value = VideoInfo(
+            "game.mp4", 100.0, 1280, 720, 30.0, "h264", "aac"
+        )
+        proc = MagicMock()
+        mock_popen.return_value = proc
+        event = threading.Event()
+
+        def communicate(timeout=None):
+            if timeout is not None:
+                event.set()
+                raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=timeout)
+            return ("", "")
+
+        proc.communicate.side_effect = communicate
+        with self.assertRaises(OperationCancelled):
+            VideoTrimmer("game.mp4").trim(
+                "out.mp4", 0, 10, reencode=True, cancel_event=event
+            )
+        proc.terminate.assert_called_once()
 
 
 if __name__ == "__main__":

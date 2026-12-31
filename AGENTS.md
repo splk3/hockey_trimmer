@@ -14,9 +14,12 @@ This repository is a Python CLI for analyzing ice hockey game footage, detecting
 The workflow is intentionally split by responsibility:
 
 - CLI and end-to-end orchestration live in `hockey_trimmer/cli.py`
+- Desktop GUI (PySide6 / QtMultimedia) lives in `hockey_trimmer/gui.py`
+- GUI media preparation, compatibility checks, and safe export live in `hockey_trimmer/gui_backend.py`
 - Scoreboard detection and ROI-based OCR live in `hockey_trimmer/detector.py`
 - Game progression and completion logic live in `hockey_trimmer/timeline.py`
 - FFmpeg/ffprobe integration and trimming logic live in `hockey_trimmer/trimmer.py`
+- Packaging and AppImage assets live in `pyproject.toml`, `packaging/`, and `scripts/gui_entry.py`
 
 ## Build, test, and lint commands
 
@@ -33,16 +36,19 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 pip install -r requirements-dev.txt
+# Optional: include the Linux desktop GUI dependencies (PySide6)
+pip install -e '.[gui,dev]'
 ```
 
 - Keep the virtual environment under the repo root as `.venv`.
 - Do not commit `.venv` or other local environment artifacts to git.
 - If needed, ensure `.venv/` is ignored by your local git config or `.git/info/exclude`.
 
-Run the full test suite:
+Run the full test suite (use `QT_QPA_PLATFORM=offscreen` in headless environments to run GUI tests):
 
 ```bash
 python -m unittest discover -s tests -v
+QT_QPA_PLATFORM=offscreen python -m unittest tests.test_gui tests.test_gui_backend -v
 ```
 
 Run a single test module or class:
@@ -68,7 +74,8 @@ python -m black --check hockey_trimmer tests
 
 CI behavior in this repo:
 
-- `.github/workflows/test.yml` runs `python -m unittest discover -s tests -v` on Python 3.11, 3.12, and 3.13, after installing FFmpeg and Tesseract.
+- `.github/workflows/test.yml` runs `python -m unittest discover -s tests -v` on Python 3.11, 3.12, and 3.13, plus `gui-test` on `ubuntu-24.04` with PySide6 and `QT_QPA_PLATFORM=offscreen`.
+- `.github/workflows/release.yml` builds and smoke-tests the Linux x86-64 AppImage on `ubuntu-24.04` (including bundling `libxcb-cursor.so.0`, verifying Qt plugin linkage with `ldd`, and running `--smoke-test <video>`), and publishes version-verified `v*` tag releases with `--clobber`.
 - `.github/workflows/linter.yml` validates the codebase with Super-Linter, including Python Black and Flake8.
 
 ## High-level architecture
@@ -95,8 +102,13 @@ The codebase is built around a video-analysis pipeline that samples frames over 
    - Uses FFprobe for video metadata and FFmpeg for frame extraction.
    - Optionally snaps trims to nearby keyframes for fast stream-copy cuts.
    - Supports lossless `-c copy`, H.264 re-encoding with `--reencode`, or HEVC with `--hevc`.
+   - Provides `external_process_env()` and `sanitized_external_env()` so frozen AppImage builds keep PyInstaller's bundled libraries out of host `ffmpeg`, `ffprobe`, and `tesseract` processes, plus optional `cancel_event` polling for GUI cancellation.
 
-The test suite mirrors this split with `test_cli.py`, `test_detector.py`, `test_ocr.py`, `test_timeline.py`, and `test_trimmer.py`.
+5. `gui.py` and `gui_backend.py`
+   - `gui.py` provides the guided PySide6 workflow (`MainWindow`, `RoiImage` with live drag preview & keyboard control, playback step/mute controls, pre/post buffer spinboxes, timeline event viewer, Fast copy / H.264 / HEVC export modes, and `--smoke-test [video]`).
+   - `gui_backend.py` handles stream compatibility checks, disk-backed concat temp placement (`choose_concat_dir`), cancellable media preparation, and non-overwriting hybrid export (atomic `os.link()` with `O_CREAT | O_EXCL` fallback for exFAT/FAT/SMB).
+
+The test suite mirrors this split with `test_cli.py`, `test_detector.py`, `test_gui.py`, `test_gui_backend.py`, `test_ocr.py`, `test_timeline.py`, and `test_trimmer.py`.
 
 ## Key conventions
 

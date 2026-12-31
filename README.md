@@ -16,10 +16,12 @@ LiveBarn, Pixellot, and standard broadcast scorebugs).
 
 ## Linux desktop app
 
-The x86-64 AppImage is intended for Ubuntu/Debian desktops with a screen of
-at least 1280x720. Download `Hockey-Trimmer-x86_64.AppImage` and its `.sha256`
-file from [Releases](https://github.com/splk3/hockey_trimmer/releases). In the
-download directory, verify and start it:
+The x86-64 AppImage is built on Ubuntu 24.04 (glibc 2.39+) for modern
+Ubuntu/Debian desktops (Ubuntu 24.04+, Debian 13+) with a screen of at least
+1280x720. It bundles Qt 6 and `libxcb-cursor0`. Download
+`Hockey-Trimmer-x86_64.AppImage` and its `.sha256` file from
+[Releases](https://github.com/splk3/hockey_trimmer/releases). In the download
+directory, verify and start it:
 
 ```bash
 sha256sum -c Hockey-Trimmer-x86_64.AppImage.sha256
@@ -29,35 +31,42 @@ chmod +x Hockey-Trimmer-x86_64.AppImage
 
 The app requires FFmpeg and FFprobe on the system; it will explain how to
 install them if missing (`sudo apt install ffmpeg`). Some desktops require
-FUSE to run AppImages; alternatively run the image with `--appimage-extract`
-and start `squashfs-root/AppRun`. If video playback is unavailable, install
-the multimedia codecs and libraries provided by your distribution. Tesseract
-is optional; the app mentions it for generic presets when it is missing.
+`libfuse2` to run AppImages (`sudo apt install libfuse2t64` on Ubuntu 24.04+);
+alternatively run the image with `--appimage-extract` and start
+`squashfs-root/AppRun`. If video playback is unavailable, install the
+multimedia codecs and libraries provided by your distribution. Tesseract is
+optional; the app mentions it for generic presets when it is missing.
 
 1. Add the files for **one** game in playing order and choose **Prepare video**.
    The parts must have matching video and audio stream parameters. Incompatible
-   parts are rejected rather than silently re-encoded. Combining parts needs
-   temporary disk space.
+   parts are rejected rather than silently re-encoded. Combining parts uses a
+   temporary file alongside the first input (falling back to system temp if
+   that folder is read-only) so large games avoid filling RAM-backed `/tmp`.
 2. Choose a scoreboard preset, play or seek to a frame with a visible scoreboard,
-   and capture it. Drag a new red box if needed, or tab to the box and use the
-   arrow keys to move it (Shift + arrows resize its right and bottom edges).
-   Confirm the box. Analyze, or skip detection and select boundaries manually.
-3. Review the detected puck-drop and final-horn references, play the video,
-   adjust clip in/out points, and refresh the boundary previews. The previews
-   are not saved. If detection fails, use the same controls to select both
+   and capture it. Drag a new box (a dashed yellow outline previews your drag)
+   or tab to the box and use the arrow keys to move it (Shift + arrows resize
+   its right and bottom edges). Use **Reset box** to restore the preset box.
+   Adjust pre/post buffer seconds if desired, confirm the box, and choose
+   **Analyze game** (or skip detection and select boundaries manually).
+3. Review the detected puck-drop/final-horn references and timeline events,
+   play the video (with mute and `-15s`..`+15s` step-seek controls), adjust
+   clip in/out points, and refresh the boundary previews. The previews are
+   not saved. If detection fails, use the same controls to select both
    boundaries yourself.
-4. Choose a new output file and confirm the export. Fast copy is the default:
-   cuts may move to nearby keyframes. Select re-encoding for more precise cuts
-   at the cost of time and quality. Existing output files are never overwritten.
-   The output filesystem must support hard links; FAT and exFAT destinations
-   are not supported. Choose a writable location on a filesystem that supports
-   hard links, such as a local ext4 filesystem.
+4. Choose an export mode (**Fast copy**, **Re-encode H.264**, or
+   **Re-encode HEVC / H.265**), pick a new output file, and confirm the export.
+   Fast copy is the default: cuts may move to nearby keyframes. Existing output
+   files are never overwritten; exports use atomic hard links when available
+   and fall back to exclusive file creation on FAT32/exFAT/SMB destinations.
+   Prepare, analysis, and export can all be cancelled cleanly.
 
 The layout scrolls on smaller windows; increase the window or display size if
 controls are difficult to see. Playback depends on your desktop's multimedia
 codecs. From source, install `pip install -e '.[gui]'` and run
-`hockey-trimmer-gui`; the existing CLI remains available as before. Version
-tags beginning with `v` trigger the tested Linux AppImage release workflow.
+`hockey-trimmer-gui`; the existing CLI remains available as before. Pull
+requests targeting `main` build and smoke-test the AppImage (without
+publishing), and version tags matching `pyproject.toml` (`vX.Y.Z`) publish
+the Linux AppImage release.
 
 ---
 

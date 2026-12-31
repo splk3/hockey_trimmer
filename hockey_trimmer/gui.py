@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 
-from PySide6.QtCore import QPoint, QRect, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEventLoop, QPoint, QRect, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QImage, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -38,10 +39,39 @@ from .detector import ScoreboardDetector
 from .gui_backend import (
     Cancelled,
     check_dependencies,
+    choose_concat_dir,
     export_video,
     prepare_video,
 )
-from .trimmer import extract_frame_at_timestamp
+from .ocr import OverlayTemplateMatcher
+from .trimmer import (
+    OperationCancelled,
+    extract_frame_at_timestamp,
+    probe_video,
+)
+
+EXPORT_MODES = (
+    (
+        "Fast copy (lossless, keyframe-snapped)",
+        False,
+        False,
+        "fast copy (cuts may move to keyframes)",
+    ),
+    (
+        "Re-encode H.264 (frame-accurate)",
+        True,
+        False,
+        "H.264 re-encode for precise cuts",
+    ),
+    (
+        "Re-encode HEVC / H.265 (smaller file, copied audio)",
+        False,
+        True,
+        "HEVC (H.265) re-encode with copied audio",
+    ),
+)
+
+STEP_DELTAS = (-15, -5, -1, 1, 5, 15)
 
 
 class Worker(QThread):
@@ -61,7 +91,7 @@ class Worker(QThread):
             if self.stop_requested.is_set():
                 raise Cancelled()
             self.succeeded.emit(result)
-        except Cancelled:
+        except (Cancelled, OperationCancelled):
             self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc) or type(exc).__name__)
@@ -81,6 +111,20 @@ def image_pixmap(image):
     )
 
 
+def analysis_progress_percent(phase, timestamp, duration):
+    """Map scan and refinement phases monotonically onto 0..100."""
+    if duration <= 0:
+        return 0
+    ratio = max(0.0, min(1.0, timestamp / duration))
+    if phase == "scan":
+        return int(ratio * 90)
+    if phase == "refine_start":
+        return 90 + int(ratio * 5)
+    if phase == "refine_end":
+        return 95 + int(ratio * 5)
+    return min(100, int(ratio * 100))
+
+
 class RoiImage(QLabel):
     changed = Signal()
 
@@ -95,8 +139,9 @@ class RoiImage(QLabel):
             "to resize its right and bottom edges."
         )
         self.image = None
-        self.roi = (0.045, 0.020, 0.255, 0.140)
+        self.roi = ScoreboardDetector.PRESETS["blackbear"]["full_roi"]
         self.origin = None
+        self.drag_current = None
 
     def set_image(self, image):
         self.image = image_pixmap(image)
@@ -112,6 +157,12 @@ class RoiImage(QLabel):
             size.width(),
             size.height(),
         )
+
+    def _clamp_to_image(self, point):
+        rect = self.image_rect()
+        x = max(rect.left(), min(rect.right(), point.x()))
+        y = max(rect.top(), min(rect.bottom(), point.y()))
+        return QPoint(x, y)
 
     def paintEvent(self, event):
         if self.image is None:
@@ -134,29 +185,43 @@ class RoiImage(QLabel):
                 ),
             )
         )
+        if self.origin is not None and self.drag_current is not None:
+            painter.setPen(QPen(Qt.yellow, 2, Qt.DashLine))
+            painter.drawRect(QRect(self.origin, self.drag_current).normalized())
 
     def mousePressEvent(self, event):
-        if self.image is not None and self.image_rect().contains(
-            event.position().toPoint()
+        if (
+            event.button() == Qt.LeftButton
+            and self.image is not None
+            and self.image_rect().contains(event.position().toPoint())
         ):
-            self.origin = event.position().toPoint()
+            point = event.position().toPoint()
+            self.origin = point
+            self.drag_current = point
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.origin is None or self.image is None:
+            return
+        self.drag_current = self._clamp_to_image(event.position().toPoint())
+        self.update()
 
     def mouseReleaseEvent(self, event):
-        if self.origin is None:
+        if event.button() != Qt.LeftButton or self.origin is None:
             return
         rect = self.image_rect()
-        point = event.position().toPoint()
-        x = max(rect.left(), min(rect.right(), point.x()))
-        y = max(rect.top(), min(rect.bottom(), point.y()))
-        selection = QRect(self.origin, QPoint(x, y)).normalized()
+        point = self._clamp_to_image(event.position().toPoint())
+        selection = QRect(self.origin, point).normalized()
         self.origin = None
+        self.drag_current = None
         if selection.width() < 5 or selection.height() < 5:
+            self.update()
             return
         self.roi = (
-            (selection.left() - rect.left()) / rect.width(),
-            (selection.top() - rect.top()) / rect.height(),
-            (selection.right() - rect.left()) / rect.width(),
-            (selection.bottom() - rect.top()) / rect.height(),
+            max(0.0, (selection.left() - rect.left()) / rect.width()),
+            max(0.0, (selection.top() - rect.top()) / rect.height()),
+            min(1.0, (selection.right() + 1 - rect.left()) / rect.width()),
+            min(1.0, (selection.bottom() + 1 - rect.top()) / rect.height()),
         )
         self.update()
         self.changed.emit()
@@ -195,18 +260,22 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Hockey Trimmer")
-        self.resize(1150, 650)
+        self.resize(1150, 700)
         self.temp = tempfile.TemporaryDirectory(prefix="hockey-trimmer-")
         self.worker = None
         self.source = None
+        self._owned_temp_source = None
+        self._active_operation = None
         self.duration = 0.0
         self.roi_confirmed = False
+        self._source_widgets = []
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
         self.build_ui()
         self.player.positionChanged.connect(self.position_changed)
         self.player.errorOccurred.connect(self.player_error)
+        self.update_controls_enabled()
         missing = check_dependencies()
         if missing:
             QMessageBox.critical(
@@ -267,18 +336,32 @@ class MainWindow(QMainWindow):
         controls.addWidget(self.roi_label)
         controls.addWidget(
             QLabel(
-                "Capture a visible scoreboard, then drag a box or focus it and use "
-                "arrow keys to move it. Shift + arrows resize its right and bottom edges."
+                "Capture a visible scoreboard, then drag a box or focus it and "
+                "use arrow keys to move it. Shift + arrows resize its right "
+                "and bottom edges."
             )
         )
         self.roi_image = RoiImage()
         self.roi_image.changed.connect(self.roi_changed)
         controls.addWidget(self.roi_image, 1)
-        self.button("Capture current frame", self.capture_roi, controls)
+        roi_buttons = QHBoxLayout()
+        controls.addLayout(roi_buttons)
+        self.capture_button = self.button(
+            "Capture current frame", self.capture_roi, roi_buttons
+        )
+        self.reset_roi_button = self.button("Reset box", self.reset_roi, roi_buttons)
         self.confirm_roi = QCheckBox("I confirmed the red box surrounds the scoreboard")
         self.confirm_roi.toggled.connect(self.roi_confirmation_changed)
         controls.addWidget(self.confirm_roi)
-        self.button("Analyze game", self.analyze, controls)
+        buffer_row = QHBoxLayout()
+        controls.addLayout(buffer_row)
+        buffer_row.addWidget(QLabel("Buffer before (s)"))
+        self.buffer_before = self.buffer_spin()
+        buffer_row.addWidget(self.buffer_before)
+        buffer_row.addWidget(QLabel("Buffer after (s)"))
+        self.buffer_after = self.buffer_spin()
+        buffer_row.addWidget(self.buffer_after)
+        self.analyze_button = self.button("Analyze game", self.analyze, controls)
         controls.addWidget(
             QLabel("Analysis is optional: you can select the clip manually below.")
         )
@@ -298,7 +381,7 @@ class MainWindow(QMainWindow):
         review.addWidget(self.video, 1)
         playback = QHBoxLayout()
         review.addLayout(playback)
-        self.button("Play / pause", self.toggle_play, playback)
+        self.play_button = self.button("Play / pause", self.toggle_play, playback)
         self.seek = QSlider(Qt.Horizontal)
         self.seek.sliderMoved.connect(self.player.setPosition)
         self.seek.actionTriggered.connect(
@@ -311,9 +394,31 @@ class MainWindow(QMainWindow):
         playback.addWidget(self.seek, 1)
         self.position_label = QLabel("00:00 / 00:00")
         playback.addWidget(self.position_label)
+        self.mute_button = QPushButton("Mute")
+        self.mute_button.setCheckable(True)
+        self.mute_button.toggled.connect(self.toggle_mute)
+        playback.addWidget(self.mute_button)
+        step_row = QHBoxLayout()
+        review.addLayout(step_row)
+        self.step_buttons = []
+        for delta in STEP_DELTAS:
+            label = f"{delta:+d}s"
+            btn = self.button(
+                label,
+                lambda _checked=False, d=delta: self.step_position(d),
+                step_row,
+            )
+            self.step_buttons.append(btn)
         self.detected = QLabel("Detected puck drop / final horn: not analyzed")
         self.detected.setWordWrap(True)
         review.addWidget(self.detected)
+        self.events_view = QPlainTextEdit()
+        self.events_view.setReadOnly(True)
+        self.events_view.setMaximumHeight(90)
+        self.events_view.setPlaceholderText(
+            "Timeline events appear here after analysis."
+        )
+        review.addWidget(self.events_view)
         form = QFormLayout()
         review.addLayout(form)
         self.start = self.time_spin()
@@ -322,10 +427,18 @@ class MainWindow(QMainWindow):
         form.addRow("Clip out (seconds)", self.end)
         inout = QHBoxLayout()
         review.addLayout(inout)
-        self.button("Set in to playhead", lambda: self.set_boundary(self.start), inout)
-        self.button("Set out to playhead", lambda: self.set_boundary(self.end), inout)
-        self.button("Jump to in", lambda: self.jump(self.start), inout)
-        self.button("Jump to out", lambda: self.jump(self.end), inout)
+        self.set_in_button = self.button(
+            "Set in to playhead", lambda: self.set_boundary(self.start), inout
+        )
+        self.set_out_button = self.button(
+            "Set out to playhead", lambda: self.set_boundary(self.end), inout
+        )
+        self.jump_in_button = self.button(
+            "Jump to in", lambda: self.jump(self.start), inout
+        )
+        self.jump_out_button = self.button(
+            "Jump to out", lambda: self.jump(self.end), inout
+        )
         previews = QHBoxLayout()
         review.addLayout(previews)
         self.in_preview = QLabel("In preview")
@@ -334,22 +447,26 @@ class MainWindow(QMainWindow):
             label.setAlignment(Qt.AlignCenter)
             label.setMinimumSize(150, 85)
             previews.addWidget(label, 1)
-        self.button("Refresh boundary previews", self.preview, review)
+        self.preview_button = self.button(
+            "Refresh boundary previews", self.preview, review
+        )
         review.addWidget(
             QLabel(
                 "4. Export: fast copy may move cuts to nearby keyframes. "
-                "Re-encoding is slower but gives more precise cuts."
+                "Re-encoding gives more precise cuts."
             )
         )
-        self.reencode = QCheckBox("Re-encode for more precise cuts")
-        review.addWidget(self.reencode)
+        self.export_mode = QComboBox()
+        for label, _, _, _ in EXPORT_MODES:
+            self.export_mode.addItem(label)
+        review.addWidget(self.export_mode)
         output = QHBoxLayout()
         review.addLayout(output)
         self.output = QLineEdit()
         self.output.setPlaceholderText("Choose a new output file")
         output.addWidget(self.output)
-        self.button("Browse", self.browse_output, output)
-        self.button("Review and export", self.export, review)
+        self.browse_button = self.button("Browse", self.browse_output, output)
+        self.export_button = self.button("Review and export", self.export, review)
         self.status = QLabel("Choose video files to begin.")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -357,10 +474,30 @@ class MainWindow(QMainWindow):
         root.addLayout(bottom)
         self.progress = QProgressBar()
         bottom.addWidget(self.progress, 1)
-        self.cancel = QPushButton("Cancel analysis")
+        self.cancel = QPushButton("Cancel")
         self.cancel.setEnabled(False)
         self.cancel.clicked.connect(self.cancel_work)
         bottom.addWidget(self.cancel)
+
+        self._source_widgets = [
+            self.capture_button,
+            self.reset_roi_button,
+            self.play_button,
+            self.seek,
+            self.mute_button,
+            *self.step_buttons,
+            self.start,
+            self.end,
+            self.set_in_button,
+            self.set_out_button,
+            self.jump_in_button,
+            self.jump_out_button,
+            self.preview_button,
+            self.export_mode,
+            self.output,
+            self.browse_button,
+            self.export_button,
+        ]
 
     def time_spin(self):
         spin = QDoubleSpinBox()
@@ -370,9 +507,30 @@ class MainWindow(QMainWindow):
         spin.setSuffix(" s")
         return spin
 
-    def busy(self, operation, success, cancellable=False):
+    def buffer_spin(self):
+        spin = QDoubleSpinBox()
+        spin.setDecimals(1)
+        spin.setRange(0.0, 120.0)
+        spin.setSingleStep(1.0)
+        spin.setValue(15.0)
+        spin.setSuffix(" s")
+        return spin
+
+    def update_controls_enabled(self):
+        has_source = self.source is not None
+        for widget in self._source_widgets:
+            widget.setEnabled(has_source)
+        self.analyze_button.setEnabled(has_source and self.roi_confirmed)
+
+    def export_mode_flags(self):
+        index = self.export_mode.currentIndex()
+        _, reencode, hevc, description = EXPORT_MODES[index]
+        return reencode, hevc, description
+
+    def busy(self, operation, success, cancellable=False, kind=None):
         if self.worker is not None:
             return
+        self._active_operation = kind
         self.splitter.setEnabled(False)
         self.cancel.setEnabled(cancellable)
         self.status.setText(
@@ -386,7 +544,7 @@ class MainWindow(QMainWindow):
         worker.progress.connect(self.report_progress)
         worker.succeeded.connect(success)
         worker.failed.connect(self.work_failed)
-        worker.cancelled.connect(self.analysis_cancelled)
+        worker.cancelled.connect(self.work_cancelled)
         worker.finished.connect(self.work_finished)
         worker.start()
 
@@ -396,18 +554,23 @@ class MainWindow(QMainWindow):
         self.progress.setValue(percent)
 
     def work_failed(self, message):
-        if self.detected.text() == "Detected puck drop / final horn: analyzing":
+        if self._active_operation == "analyze":
             self.detected.setText("Analysis failed. Select boundaries manually.")
         self.status.setText(
-            "Could not complete the operation. Manual review remains available if a video is prepared."
+            "Could not complete the operation. Manual review remains available "
+            "if a video is prepared."
         )
         QMessageBox.warning(self, "Hockey Trimmer", message)
 
-    def analysis_cancelled(self):
-        self.detected.setText("Analysis cancelled. Select boundaries manually.")
-        self.status.setText("Analysis cancelled. Manual review is available.")
+    def work_cancelled(self):
+        if self._active_operation == "analyze":
+            self.detected.setText("Analysis cancelled. Select boundaries manually.")
+            self.status.setText("Analysis cancelled. Manual review is available.")
+        else:
+            self.status.setText("Operation cancelled.")
 
     def work_finished(self):
+        self._active_operation = None
         self.splitter.setEnabled(True)
         self.cancel.setEnabled(False)
         self.progress.setRange(0, 100)
@@ -417,22 +580,38 @@ class MainWindow(QMainWindow):
     def cancel_work(self):
         if self.worker:
             self.worker.stop_requested.set()
-            self.status.setText("Cancelling after the current frame...")
+            self.status.setText("Cancelling operation...")
+
+    def _cleanup_owned_temp_source(self):
+        if self._owned_temp_source:
+            try:
+                os.unlink(self._owned_temp_source)
+            except OSError:
+                pass
+            self._owned_temp_source = None
 
     def reset_source(self):
         self.player.stop()
         self.player.setSource(QUrl())
+        self._cleanup_owned_temp_source()
         self.source = None
-        self.duration = 0
+        self.duration = 0.0
         self.detected.setText("Detected puck drop / final horn: not analyzed")
+        self.events_view.clear()
         self.confirm_roi.setChecked(False)
         self.roi_image.image = None
+        self.roi_image.origin = None
+        self.roi_image.drag_current = None
         self.roi_image.update()
         self.start.setMaximum(0)
         self.end.setMaximum(0)
         self.seek.setMaximum(0)
-        self.in_preview.clear()
-        self.out_preview.clear()
+        self.seek.setValue(0)
+        self.position_label.setText("00:00 / 00:00")
+        self.output.clear()
+        self.in_preview.setText("In preview")
+        self.out_preview.setText("Out preview")
+        self.update_controls_enabled()
 
     def add_files(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Select game files")
@@ -470,20 +649,32 @@ class MainWindow(QMainWindow):
             )
             return
         self.reset_source()
-        self.busy(lambda worker: prepare_video(paths, self.temp.name), self.prepared)
+        concat_dir = choose_concat_dir(paths, self.temp.name)
+        self.busy(
+            lambda worker: prepare_video(
+                paths, concat_dir, cancel_event=worker.stop_requested
+            ),
+            self.prepared,
+            cancellable=True,
+            kind="prepare",
+        )
 
     def prepared(self, result):
         self.source, info = result
+        inputs = [self.parts.item(i).text() for i in range(self.parts.count())]
+        self._owned_temp_source = self.source if self.source not in inputs else None
         self.duration = info.duration
         maximum = int(self.duration * 100) / 100
         self.start.setMaximum(maximum)
         self.end.setMaximum(maximum)
         self.end.setValue(maximum)
         self.seek.setMaximum(int(self.duration * 1000))
+        self.position_label.setText(f"00:00 / {format_seconds(self.duration)}")
         self.player.setSource(QUrl.fromLocalFile(os.path.abspath(self.source)))
         first = Path(self.parts.item(0).text())
         suggested = first.with_name(first.stem + "_trimmed" + first.suffix)
         self.output.setText(str(suggested))
+        self.update_controls_enabled()
         self.status.setText(
             "Video ready. Seek to the scoreboard or choose manual boundaries."
         )
@@ -499,6 +690,12 @@ class MainWindow(QMainWindow):
             else ""
         )
 
+    def reset_roi(self):
+        preset = self.preset.currentText()
+        self.roi_image.roi = ScoreboardDetector.PRESETS[preset]["full_roi"]
+        self.roi_image.update()
+        self.roi_changed()
+
     def roi_changed(self):
         self.confirm_roi.setChecked(False)
         self.roi_confirmed = False
@@ -506,6 +703,7 @@ class MainWindow(QMainWindow):
             f"Preset: {self.preset.currentText()} | Scoreboard box: "
             + ", ".join(f"{value:.3f}" for value in self.roi_image.roi)
         )
+        self.update_controls_enabled()
 
     def roi_confirmation_changed(self, checked):
         if checked and self.roi_image.image is None:
@@ -517,6 +715,7 @@ class MainWindow(QMainWindow):
             )
         else:
             self.roi_confirmed = checked
+            self.update_controls_enabled()
 
     def capture_roi(self):
         if not self.source:
@@ -537,7 +736,7 @@ class MainWindow(QMainWindow):
             self.roi_changed()
             self.status.setText("Check the red box and drag to adjust it if needed.")
 
-        self.busy(capture, captured)
+        self.busy(capture, captured, kind="capture")
 
     def analyze(self):
         if not self.source or not self.roi_confirmed:
@@ -553,24 +752,45 @@ class MainWindow(QMainWindow):
             self.roi_image.roi,
             self.duration,
         )
+        buffer_before = self.buffer_before.value()
+        buffer_after = self.buffer_after.value()
         self.detected.setText("Detected puck drop / final horn: analyzing")
+        self.events_view.clear()
 
         def run(worker):
             def observe(observation):
                 if worker.stop_requested.is_set():
                     raise Cancelled()
+                phase = observation.phase.replace("_", " ")
+                timestamp_text = format_seconds(observation.timestamp)
+                percent = analysis_progress_percent(
+                    observation.phase, observation.timestamp, duration
+                )
                 worker.progress.emit(
-                    f"Analyzing: {observation.phase.replace('_', ' ')} at {format_seconds(observation.timestamp)}",
-                    min(100, int(observation.timestamp / duration * 100)),
+                    f"Analyzing: {phase} at {timestamp_text}",
+                    percent,
                 )
 
             return analyze_video(
-                source, preset=preset, custom_roi=roi, observer=observe
+                source,
+                buffer_before=buffer_before,
+                buffer_after=buffer_after,
+                preset=preset,
+                custom_roi=roi,
+                observer=observe,
             )
 
-        self.busy(run, self.analyzed, cancellable=True)
+        self.busy(run, self.analyzed, cancellable=True, kind="analyze")
 
     def analyzed(self, boundaries):
+        if boundaries.events:
+            lines = [
+                f"[{ev.timestamp_formatted}] {ev.description}"
+                for ev in boundaries.events
+            ]
+            self.events_view.setPlainText("\n".join(lines))
+        else:
+            self.events_view.setPlainText("No timeline events recorded.")
         if boundaries.game_found:
             self.start.setValue(boundaries.cut_start_time)
             self.end.setValue(boundaries.cut_end_time)
@@ -598,6 +818,17 @@ class MainWindow(QMainWindow):
             self.player.pause()
         else:
             self.player.play()
+
+    def toggle_mute(self, muted):
+        self.audio.setMuted(muted)
+        self.mute_button.setText("Unmute" if muted else "Mute")
+
+    def step_position(self, delta_seconds):
+        if not self.source:
+            return
+        max_ms = int(self.duration * 1000)
+        target = max(0, min(max_ms, self.player.position() + int(delta_seconds * 1000)))
+        self.player.setPosition(target)
 
     def player_error(self, error, message):
         if message:
@@ -647,7 +878,7 @@ class MainWindow(QMainWindow):
                 "Previews are not saved. Adjust boundaries and refresh as needed."
             )
 
-        self.busy(capture, show)
+        self.busy(capture, show, kind="preview")
 
     def browse_output(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -655,8 +886,14 @@ class MainWindow(QMainWindow):
             "Choose a new output",
             self.output.text(),
             "Video (*.mp4 *.mkv *.mov)",
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if path:
+            if not Path(path).suffix:
+                default_ext = (
+                    Path(self.source).suffix if self.source else ""
+                ) or ".mp4"
+                path += default_ext
             self.output.setText(path)
 
     def export(self):
@@ -688,23 +925,29 @@ class MainWindow(QMainWindow):
                 "Choose an end after the start within the video.",
             )
             return
-        mode = (
-            "re-encode for precision"
-            if self.reencode.isChecked()
-            else "fast copy (cuts may move to keyframes)"
-        )
+        reencode, hevc, mode = self.export_mode_flags()
+        window_text = f"{format_seconds(start)} to {format_seconds(end)}"
         answer = QMessageBox.question(
             self,
             "Confirm export",
-            f"Export {format_seconds(start)} to {format_seconds(end)} using {mode}?\n\n{output}",
+            f"Export {window_text} using {mode}?\n\n{output}",
         )
         if answer != QMessageBox.Yes:
             return
         self.player.pause()
-        reencode = self.reencode.isChecked()
         self.busy(
-            lambda worker: export_video(self.source, output, start, end, reencode),
+            lambda worker: export_video(
+                self.source,
+                output,
+                start,
+                end,
+                reencode,
+                hevc=hevc,
+                cancel_event=worker.stop_requested,
+            ),
             lambda _: self.exported(output),
+            cancellable=True,
+            kind="export",
         )
 
     def exported(self, output):
@@ -713,17 +956,75 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self.worker is not None:
-            QMessageBox.information(
+            answer = QMessageBox.question(
                 self,
-                "Work in progress",
-                "Wait for the current operation to finish before closing.",
+                "Operation in progress",
+                "Cancel the current operation and quit?",
             )
-            event.ignore()
-            return
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.worker.stop_requested.set()
+            self.worker.wait(5000)
         self.player.stop()
         self.player.setSource(QUrl())
+        self._cleanup_owned_temp_source()
         self.temp.cleanup()
         event.accept()
+
+
+def run_smoke_test(window, video_path=None):
+    """Verify bundled templates and, when given a video, media tools and playback."""
+    matcher = OverlayTemplateMatcher()
+    if not matcher.has_period_templates or not matcher.has_digit_templates:
+        print(
+            "Smoke test failed: Blackbear OCR templates failed to load.",
+            file=sys.stderr,
+        )
+        return 1
+    if video_path is None:
+        return 0
+    info = probe_video(video_path)
+    if info.duration <= 0:
+        print(
+            f"Smoke test failed: ffprobe returned invalid duration {info.duration}.",
+            file=sys.stderr,
+        )
+        return 1
+    frame = extract_frame_at_timestamp(video_path, min(0.1, info.duration / 2))
+    if frame is None:
+        print(
+            "Smoke test failed: ffmpeg could not extract a frame.",
+            file=sys.stderr,
+        )
+        return 1
+    window.parts.addItem(video_path)
+    window.prepared((video_path, info))
+    loop = QEventLoop()
+    decoded = []
+
+    def on_frame(video_frame):
+        if video_frame.isValid():
+            decoded.append(video_frame)
+            loop.quit()
+
+    window.video.videoSink().videoFrameChanged.connect(on_frame)
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    timer.start(10000)
+    window.player.play()
+    loop.exec()
+    timer.stop()
+    window.player.stop()
+    if not decoded:
+        print(
+            "Smoke test failed: QMediaPlayer did not decode a video frame: "
+            + window.player.errorString(),
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 def main():
@@ -731,13 +1032,20 @@ def main():
     window = MainWindow()
     screen = app.primaryScreen()
     smoke_test = "--smoke-test" in sys.argv
-    if (
-        not smoke_test
-        and screen
-        and (
-            screen.availableGeometry().width() < 1150
-            or screen.availableGeometry().height() < 650
+    if smoke_test:
+        idx = sys.argv.index("--smoke-test")
+        smoke_video = (
+            sys.argv[idx + 1]
+            if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-")
+            else None
         )
+        window.show()
+        code = run_smoke_test(window, smoke_video)
+        window.close()
+        return code
+    if screen and (
+        screen.availableGeometry().width() < 1150
+        or screen.availableGeometry().height() < 650
     ):
         QMessageBox.information(
             window,
@@ -746,8 +1054,6 @@ def main():
             "the window or display size. Scroll if needed.",
         )
     window.show()
-    if smoke_test:
-        QTimer.singleShot(1000, app.quit)
     return app.exec()
 
 

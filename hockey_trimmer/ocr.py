@@ -9,6 +9,8 @@ from typing import Optional, Tuple, Dict
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .trimmer import sanitized_external_env
+
 try:
     import pytesseract
 
@@ -657,7 +659,8 @@ class ScoreboardOCR:
         self.tesseract_error: Optional[str] = None
         if HAS_PYTESSERACT:
             try:
-                pytesseract.get_tesseract_version()
+                with sanitized_external_env():
+                    pytesseract.get_tesseract_version()
                 self.has_tesseract_bin = True
             except (
                 OSError,
@@ -741,7 +744,8 @@ class ScoreboardOCR:
             config += f" -c tessedit_char_whitelist={whitelist}"
 
         try:
-            text = pytesseract.image_to_string(img, config=config)
+            with sanitized_external_env():
+                text = pytesseract.image_to_string(img, config=config)
             return text.strip()
         except Exception:
             return ""

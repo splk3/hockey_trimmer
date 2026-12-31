@@ -42,7 +42,7 @@ jobs:
           python -m unittest discover -s tests -v
 
   gui-test:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -57,7 +57,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libegl1 libpulse0 libva-drm2 libva2 \
+          sudo apt-get install -y ffmpeg tesseract-ocr libegl1 libpulse0 libva-drm2 libva2 \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0
 

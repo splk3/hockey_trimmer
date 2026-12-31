@@ -4,6 +4,7 @@ Tests for OCR parsing functions and ScoreboardOCR.
 
 import os
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -127,6 +128,54 @@ class TestOCR(unittest.TestCase):
             probe.side_effect = RuntimeError("unexpected bug")
             with self.assertRaisesRegex(RuntimeError, "unexpected bug"):
                 ScoreboardOCR()
+
+    def test_pytesseract_calls_restore_ld_library_path_when_frozen(self):
+        seen_version_env = {}
+        seen_ocr_env = {}
+
+        def fake_version():
+            seen_version_env["LD_LIBRARY_PATH"] = os.environ.get("LD_LIBRARY_PATH")
+            seen_version_env["LD_LIBRARY_PATH_ORIG"] = os.environ.get(
+                "LD_LIBRARY_PATH_ORIG"
+            )
+            return "5.3.0"
+
+        def fake_image_to_string(img, config=""):
+            seen_ocr_env["LD_LIBRARY_PATH"] = os.environ.get("LD_LIBRARY_PATH")
+            seen_ocr_env["LD_LIBRARY_PATH_ORIG"] = os.environ.get(
+                "LD_LIBRARY_PATH_ORIG"
+            )
+            return "3"
+
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.dict(
+                os.environ,
+                {"LD_LIBRARY_PATH": "/bundled", "LD_LIBRARY_PATH_ORIG": "/system"},
+                clear=True,
+            ),
+            patch("hockey_trimmer.ocr.HAS_PYTESSERACT", True),
+            patch(
+                "hockey_trimmer.ocr.pytesseract.get_tesseract_version",
+                side_effect=fake_version,
+            ),
+            patch(
+                "hockey_trimmer.ocr.pytesseract.image_to_string",
+                side_effect=fake_image_to_string,
+            ),
+        ):
+            ocr = ScoreboardOCR()
+            self.assertEqual(ocr.read_text(Image.new("L", (10, 10))), "3")
+            self.assertEqual(os.environ.get("LD_LIBRARY_PATH"), "/bundled")
+            self.assertEqual(os.environ.get("LD_LIBRARY_PATH_ORIG"), "/system")
+        self.assertEqual(
+            seen_version_env,
+            {"LD_LIBRARY_PATH": "/system", "LD_LIBRARY_PATH_ORIG": None},
+        )
+        self.assertEqual(
+            seen_ocr_env,
+            {"LD_LIBRARY_PATH": "/system", "LD_LIBRARY_PATH_ORIG": None},
+        )
 
 
 @unittest.skipUnless(HAS_CV2, "OpenCV is required for template matching")

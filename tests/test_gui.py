@@ -59,12 +59,200 @@ class TestDesktopWindow(unittest.TestCase):
         image.set_image(Image.new("RGB", (400, 200)))
         rect = image.image_rect()
         start = QPoint(rect.x() + rect.width() // 10, rect.y() + rect.height() // 10)
+        mid = QPoint(rect.x() + rect.width() // 3, rect.y() + rect.height() // 3)
         end = QPoint(rect.x() + rect.width() // 2, rect.y() + rect.height() // 2)
         QTest.mousePress(image, Qt.LeftButton, pos=start)
+        QTest.mouseMove(image, pos=mid)
+        self.assertEqual(image.drag_current, mid)
         QTest.mouseRelease(image, Qt.LeftButton, pos=end)
+        self.assertIsNone(image.drag_current)
         for actual, expected in zip(image.roi, (0.1, 0.1, 0.5, 0.5)):
             self.assertAlmostEqual(actual, expected, delta=0.01)
         self.assertFalse(self.window.roi_confirmed)
+
+    def test_right_click_ignored_and_reset_box_restores_preset(self):
+        from PIL import Image
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+
+        image = self.window.roi_image
+        image.resize(400, 200)
+        image.set_image(Image.new("RGB", (400, 200)))
+        original = image.roi
+        QTest.mousePress(image, Qt.RightButton, pos=QPoint(20, 20))
+        QTest.mouseRelease(image, Qt.RightButton, pos=QPoint(120, 120))
+        self.assertEqual(image.roi, original)
+        image.roi = (0.2, 0.2, 0.4, 0.4)
+        self.window.confirm_roi.setChecked(True)
+        self.window.reset_roi()
+        self.assertEqual(image.roi, original)
+        self.assertFalse(self.window.roi_confirmed)
+
+    def test_progressive_enablement_and_reset_source_cleanup(self):
+        from hockey_trimmer.trimmer import VideoInfo
+
+        self.assertFalse(self.window.export_button.isEnabled())
+        self.assertFalse(self.window.analyze_button.isEnabled())
+        self.assertFalse(self.window.play_button.isEnabled())
+        with tempfile.TemporaryDirectory() as directory:
+            input_file = Path(directory) / "part1.mp4"
+            temp_concat = Path(directory) / ".hockey-trimmer-concat-test.tmp.mkv"
+            input_file.touch()
+            temp_concat.touch()
+            self.window.parts.addItem(str(input_file))
+            self.window.prepared(
+                (
+                    str(temp_concat),
+                    VideoInfo(str(temp_concat), 90, 1280, 720, 30, "h264", "aac"),
+                )
+            )
+            self.assertTrue(self.window.export_button.isEnabled())
+            self.assertTrue(self.window.play_button.isEnabled())
+            self.assertFalse(self.window.analyze_button.isEnabled())
+            self.window.events_view.setPlainText("old event")
+            self.window.in_preview.setText("")
+            self.window.reset_source()
+            self.assertFalse(temp_concat.exists())
+            self.assertEqual(self.window.position_label.text(), "00:00 / 00:00")
+            self.assertEqual(self.window.output.text(), "")
+            self.assertEqual(self.window.events_view.toPlainText(), "")
+            self.assertEqual(self.window.in_preview.text(), "In preview")
+            self.assertEqual(self.window.out_preview.text(), "Out preview")
+            self.assertFalse(self.window.export_button.isEnabled())
+
+    def test_step_seek_and_mute_controls(self):
+        from hockey_trimmer.trimmer import VideoInfo
+
+        self.window.parts.addItem("/tmp/game.mp4")
+        self.window.prepared(
+            (
+                "/tmp/game.mp4",
+                VideoInfo("/tmp/game.mp4", 60, 1280, 720, 30, "h264", "aac"),
+            )
+        )
+        with (
+            patch.object(self.window.player, "position", return_value=10000),
+            patch.object(self.window.player, "setPosition") as set_pos,
+        ):
+            self.window.step_position(5)
+            set_pos.assert_called_with(15000)
+            self.window.step_position(-15)
+            set_pos.assert_called_with(0)
+        self.window.mute_button.setChecked(True)
+        self.assertTrue(self.window.audio.isMuted())
+        self.assertEqual(self.window.mute_button.text(), "Unmute")
+        self.window.mute_button.setChecked(False)
+        self.assertFalse(self.window.audio.isMuted())
+        self.assertEqual(self.window.mute_button.text(), "Mute")
+
+    def test_analyze_forwards_buffers_displays_events_and_progress(self):
+        from PIL import Image
+        from hockey_trimmer.gui import analysis_progress_percent
+        from hockey_trimmer.timeline import GameBoundaries, TimelineEvent
+        from hockey_trimmer.trimmer import VideoInfo
+
+        self.assertLessEqual(
+            analysis_progress_percent("scan", 90, 100),
+            analysis_progress_percent("refine_start", 5, 100),
+        )
+        self.assertLessEqual(
+            analysis_progress_percent("refine_start", 95, 100),
+            analysis_progress_percent("refine_end", 10, 100),
+        )
+        self.window.parts.addItem("/tmp/game.mp4")
+        self.window.prepared(
+            (
+                "/tmp/game.mp4",
+                VideoInfo("/tmp/game.mp4", 200, 1280, 720, 30, "h264", "aac"),
+            )
+        )
+        self.window.roi_image.set_image(Image.new("RGB", (320, 180)))
+        self.window.confirm_roi.setChecked(True)
+        self.window.buffer_before.setValue(20.0)
+        self.window.buffer_after.setValue(25.0)
+        self.assertTrue(self.window.analyze_button.isEnabled())
+
+        boundaries = GameBoundaries(
+            game_found=True,
+            puck_drop_time=30.0,
+            final_horn_time=150.0,
+            cut_start_time=10.0,
+            cut_end_time=175.0,
+            events=[TimelineEvent(30.0, "Period 1 started")],
+        )
+        captured = {}
+
+        def fake_busy(op, success, cancellable=False, kind=None):
+            captured["cancellable"] = cancellable
+            captured["kind"] = kind
+            worker = type("W", (), {"stop_requested": __import__("threading").Event()})
+            success(op(worker))
+
+        with (
+            patch.object(self.window, "busy", side_effect=fake_busy),
+            patch(
+                "hockey_trimmer.gui.analyze_video", return_value=boundaries
+            ) as mock_analyze,
+        ):
+            self.window.analyze()
+        self.assertTrue(captured["cancellable"])
+        self.assertEqual(captured["kind"], "analyze")
+        self.assertEqual(mock_analyze.call_args.kwargs["buffer_before"], 20.0)
+        self.assertEqual(mock_analyze.call_args.kwargs["buffer_after"], 25.0)
+        self.assertEqual(self.window.start.value(), 10.0)
+        self.assertEqual(self.window.end.value(), 175.0)
+        self.assertIn("Period 1 started", self.window.events_view.toPlainText())
+
+    def test_export_forwards_selected_mode_and_validates(self):
+        from PySide6.QtWidgets import QMessageBox
+        from hockey_trimmer.trimmer import VideoInfo
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = str(Path(directory) / "out.mp4")
+            self.window.parts.addItem("/tmp/game.mp4")
+            self.window.prepared(
+                (
+                    "/tmp/game.mp4",
+                    VideoInfo("/tmp/game.mp4", 100, 1280, 720, 30, "h264", "aac"),
+                )
+            )
+            self.window.output.setText(target)
+            self.window.start.setValue(5)
+            self.window.end.setValue(50)
+            for idx, (exp_reencode, exp_hevc) in enumerate(
+                ((False, False), (True, False), (False, True))
+            ):
+                self.window.export_mode.setCurrentIndex(idx)
+                with (
+                    patch.object(QMessageBox, "question", return_value=QMessageBox.Yes),
+                    patch.object(QMessageBox, "information"),
+                    patch.object(
+                        self.window,
+                        "busy",
+                        side_effect=lambda op, ok, cancellable=False, kind=None: ok(
+                            op(
+                                type(
+                                    "W",
+                                    (),
+                                    {"stop_requested": __import__("threading").Event()},
+                                )
+                            )
+                        ),
+                    ),
+                    patch("hockey_trimmer.gui.export_video") as mock_export,
+                ):
+                    self.window.export()
+                self.assertEqual(mock_export.call_args.args[4], exp_reencode)
+                self.assertEqual(mock_export.call_args.kwargs["hevc"], exp_hevc)
+
+    def test_smoke_test_checks_templates(self):
+        from hockey_trimmer.gui import run_smoke_test
+
+        self.assertEqual(run_smoke_test(self.window), 0)
+        with patch("hockey_trimmer.gui.OverlayTemplateMatcher") as mock_matcher:
+            mock_matcher.return_value.has_period_templates = False
+            mock_matcher.return_value.has_digit_templates = True
+            self.assertEqual(run_smoke_test(self.window), 1)
 
     def test_keyboard_moves_and_resizes_scoreboard_box(self):
         from PIL import Image
