@@ -2,15 +2,114 @@
 FFmpeg video probing, frame extraction, keyframe snapping, and trimming utilities.
 """
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 import io
 from PIL import Image
+
+_ENV_LOCK = threading.Lock()
+
+
+class OperationCancelled(Exception):
+    """Raised when an in-progress media operation is cancelled."""
+
+
+def external_process_env():
+    """Keep bundled libraries out of external media tools' search path."""
+    if not getattr(sys, "frozen", False):
+        return None
+    env = os.environ.copy()
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if not original:
+        env.pop("LD_LIBRARY_PATH", None)
+    else:
+        env["LD_LIBRARY_PATH"] = original
+    return env
+
+
+@contextlib.contextmanager
+def sanitized_external_env():
+    """Temporarily restore LD_LIBRARY_PATH for external helpers called in-process."""
+    if not getattr(sys, "frozen", False):
+        yield
+        return
+    with _ENV_LOCK:
+        had_ld = "LD_LIBRARY_PATH" in os.environ
+        old_ld = os.environ.get("LD_LIBRARY_PATH")
+        had_orig = "LD_LIBRARY_PATH_ORIG" in os.environ
+        old_orig = os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+        if not old_orig:
+            os.environ.pop("LD_LIBRARY_PATH", None)
+        else:
+            os.environ["LD_LIBRARY_PATH"] = old_orig
+        try:
+            yield
+        finally:
+            if had_ld:
+                os.environ["LD_LIBRARY_PATH"] = old_ld
+            else:
+                os.environ.pop("LD_LIBRARY_PATH", None)
+            if had_orig:
+                os.environ["LD_LIBRARY_PATH_ORIG"] = old_orig
+            else:
+                os.environ.pop("LD_LIBRARY_PATH_ORIG", None)
+
+
+def _run_subprocess(
+    cmd: Sequence[str],
+    *,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text: bool = False,
+    check: bool = False,
+    env: Optional[dict] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> subprocess.CompletedProcess:
+    """Run a subprocess, with optional polling cancellation via Popen."""
+    if cancel_event is None:
+        return subprocess.run(
+            cmd,
+            stdout=stdout,
+            stderr=stderr,
+            text=text,
+            check=check,
+            env=env,
+        )
+    if cancel_event.is_set():
+        raise OperationCancelled()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=stdout,
+        stderr=stderr,
+        text=text,
+        env=env,
+    )
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.1)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                raise OperationCancelled()
+    completed = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    if check and proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=out, stderr=err
+        )
+    return completed
 
 
 @dataclass
@@ -41,7 +140,12 @@ def probe_video(video_path: str) -> VideoInfo:
         video_path,
     ]
     res = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+        env=external_process_env(),
     )
     data = json.loads(res.stdout)
 
@@ -80,7 +184,9 @@ def probe_video(video_path: str) -> VideoInfo:
 
 
 def extract_frame_at_timestamp(
-    video_path: str, timestamp_sec: float
+    video_path: str,
+    timestamp_sec: float,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Optional[Image.Image]:
     """
     Extract a single frame from video as a PIL Image using ffmpeg pipe.
@@ -102,11 +208,18 @@ def extract_frame_at_timestamp(
         "-",
     ]
     try:
-        proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True
+        proc = _run_subprocess(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            env=external_process_env(),
+            cancel_event=cancel_event,
         )
         if proc.stdout:
             return Image.open(io.BytesIO(proc.stdout)).convert("RGB")
+    except OperationCancelled:
+        raise
     except Exception:
         pass
     return None
@@ -144,6 +257,7 @@ def get_keyframes_near(
             stderr=subprocess.DEVNULL,
             text=True,
             check=True,
+            env=external_process_env(),
         )
         keyframes = []
         for line in res.stdout.strip().splitlines():
@@ -185,7 +299,11 @@ def _ffconcat_quote(path: str) -> str:
     return "'" + path.replace("'", "'\\''") + "'"
 
 
-def concat_videos(input_paths: Sequence[str], output_path: str) -> bool:
+def concat_videos(
+    input_paths: Sequence[str],
+    output_path: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
     """
     Losslessly concatenate videos, in the given order, into output_path.
 
@@ -224,8 +342,13 @@ def concat_videos(input_paths: Sequence[str], output_path: str) -> bool:
             output_path,
         ]
         try:
-            res = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            res = _run_subprocess(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=external_process_env(),
+                cancel_event=cancel_event,
             )
         except OSError as exc:
             print(f"Video concatenation failed:\n{exc}", file=sys.stderr)
@@ -255,12 +378,15 @@ class VideoTrimmer:
         reencode: bool = False,
         snap_keyframes: bool = True,
         hevc: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> bool:
         """
         Cut video from cut_start to cut_end.
         """
         if reencode and hevc:
             raise ValueError("H.264 and HEVC modes are mutually exclusive.")
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperationCancelled()
         actual_start = cut_start
         actual_end = cut_end
 
@@ -343,8 +469,13 @@ class VideoTrimmer:
                 output_path,
             ]
 
-        res = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        res = _run_subprocess(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=external_process_env(),
+            cancel_event=cancel_event,
         )
         if hevc and res.returncode != 0:
             print(f"HEVC encoding failed:\n{res.stderr}", file=sys.stderr)

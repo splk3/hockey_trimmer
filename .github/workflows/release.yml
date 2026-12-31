@@ -1,0 +1,158 @@
+name: Linux release
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg tesseract-ocr libegl1 libpulse0 libva-drm2 libva2 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0
+      - name: Install Python dependencies
+        run: python -m pip install -e '.[gui]' -r requirements-dev.txt
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libegl1 libpulse0 libva-drm2 libva2 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0
+          python -m pip install -e '.[gui]' PySide6==6.12.1 pyinstaller==6.17.0
+      - name: Build AppDir
+        run: |
+          XCB_CURSOR_LIB="$(ldconfig -p | awk '/libxcb-cursor\.so\.0/{print $NF; exit}')"
+          test -n "$XCB_CURSOR_LIB"
+          python -m PyInstaller --noconfirm --clean --onedir \
+            --name hockey-trimmer --collect-data hockey_trimmer \
+            --add-binary "${XCB_CURSOR_LIB}:." \
+            scripts/gui_entry.py
+          mkdir -p AppDir/usr/bin
+          cp -a dist/hockey-trimmer/. AppDir/usr/bin/
+          cp packaging/AppRun AppDir/AppRun
+          chmod +x AppDir/AppRun
+          cp packaging/hockey-trimmer.desktop packaging/hockey-trimmer.svg AppDir/
+      - name: Verify bundled Qt plugin shared libraries
+        run: |
+          lib_path="AppDir/usr/bin/_internal:AppDir/usr/bin/_internal/PySide6/Qt/lib"
+          for name in libqxcb.so libffmpegmediaplugin.so; do
+            plugin="$(find AppDir -name "$name" -print -quit)"
+            if [ -z "$plugin" ]; then
+              echo "Expected Qt plugin missing: $name" >&2
+              exit 1
+            fi
+            echo "Checking $plugin"
+            output="$(LD_LIBRARY_PATH="$lib_path" ldd "$plugin")"
+            echo "$output"
+            if printf '%s\n' "$output" | grep -q "not found"; then
+              echo "Missing shared libraries detected for $plugin" >&2
+              exit 1
+            fi
+          done
+      - name: Build AppImage with verified appimagetool
+        run: |
+          curl --fail --location --retry 3 \
+            -o appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool.AppImage" | sha256sum --check
+          chmod +x appimagetool.AppImage
+          curl --fail --location --retry 3 \
+            -o appimage-runtime \
+            https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  appimage-runtime" | sha256sum --check
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage \
+            --runtime-file appimage-runtime AppDir Hockey-Trimmer-x86_64.AppImage
+          sha256sum Hockey-Trimmer-x86_64.AppImage > Hockey-Trimmer-x86_64.AppImage.sha256
+      - name: Smoke-test AppImage
+        env:
+          QT_QPA_PLATFORM: offscreen
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          ffmpeg -v error -f lavfi -i testsrc2=size=160x120:rate=10:duration=2 \
+            -c:v libx264 /tmp/smoke.mp4
+          ./Hockey-Trimmer-x86_64.AppImage --smoke-test /tmp/smoke.mp4
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Hockey-Trimmer-x86_64-AppImage
+          path: |
+            Hockey-Trimmer-x86_64.AppImage
+            Hockey-Trimmer-x86_64.AppImage.sha256
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Verify tag matches package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = pyproject["project"]["version"]
+          init_text = Path("hockey_trimmer/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+          if not match:
+              raise SystemExit("Could not find __version__ in hockey_trimmer/__init__.py")
+          init_version = match.group(1)
+          expected = f"v{pkg_version}"
+          if pkg_version != init_version or tag != expected:
+              raise SystemExit(
+                  f"Version mismatch: tag={tag}, pyproject={pkg_version}, __init__={init_version}"
+              )
+          PY
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: Hockey-Trimmer-x86_64-AppImage
+          path: Hockey-Trimmer-x86_64-AppImage
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
+          gh release upload --clobber "$TAG" \
+            Hockey-Trimmer-x86_64-AppImage/Hockey-Trimmer-x86_64.AppImage \
+            Hockey-Trimmer-x86_64-AppImage/Hockey-Trimmer-x86_64.AppImage.sha256
